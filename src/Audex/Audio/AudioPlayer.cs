@@ -27,9 +27,32 @@ namespace Audex.Audio
         private GCHandle? _pinnedBuffer;
         private bool _isModuleHandle;
         private AudioPlayerState _state = AudioPlayerState.Idle;
-        private WasapiProcedure? _wasapiProc;
+        private sealed class Output
+        {
+            public readonly object Gate = new object();
+            public AudioPlayer? Active;
+            public int Users;
+            public readonly WasapiProcedure Callback;
+
+            public Output() { Callback = Read; }
+
+            private int Read(IntPtr buffer, int length, IntPtr user)
+            {
+                lock (Gate)
+                {
+                    if (Active != null) return Active.WasapiCallback(buffer, length, user);
+                    ZeroMemory(buffer, length);
+                    return length;
+                }
+            }
+        }
+
+        private static readonly Dictionary<int, Output> Outputs = new Dictionary<int, Output>();
+        private Output? _output;
+        private int _endpoint;
         private int _endOfStreamFlag;
         private bool _isInitialized;   // Bass.Init(0) (NoSound core) succeeded — persists across device switches
+        private bool _isCoreUserRegistered; // counted as a user of the process-wide BASS core
         private bool _wasapiReady;     // WASAPI + mixer are currently set up and usable by LoadFile/playback
         private double _totalDurationSeconds;
         private bool _disposed;
@@ -85,7 +108,7 @@ namespace Audex.Audio
 
         private bool InitializeCore(int deviceIndex)
         {
-            if (_isInitialized) return true;
+            if (_isInitialized) return _wasapiReady || SwitchDeviceCore(deviceIndex);
 
             try
             {
@@ -98,14 +121,24 @@ namespace Audex.Audio
                     return false;
                 }
 
-                _wasapiProc = WasapiCallback;
 
-                // Bass.Init(0) = NoSound device — required for WASAPI decode-stream path
+
+                // Bass.Init(0) = NoSound device — required for WASAPI decode-stream path.
+                // The BASS core is process-wide, and Explorer can create a second handler instance
+                // inside the same prevhost.exe before the previous one is unloaded. BASS then reports
+                // BASS_ERROR_ALREADY, which means "the core is already up" — reusing it is correct.
+                // Treating it as a failure used to disable playback for every file that process served.
                 if (!Bass.Init(0))
                 {
-                    Logger.Error($"[AudioPlayer] Bass.Init(0) failed: {Bass.LastError}");
-                    SetState(AudioPlayerState.Error);
-                    return false;
+                    Errors initError = Bass.LastError;
+                    if (initError != Errors.Already)
+                    {
+                        Logger.Error($"[AudioPlayer] Bass.Init(0) failed: {initError}");
+                        SetState(AudioPlayerState.Error);
+                        return false;
+                    }
+
+                    Logger.Info("[AudioPlayer] BASS core already initialized in this process — reusing it");
                 }
 
                 // Load BASS plugins for extended format support (AAC, WMA, Opus)
@@ -114,11 +147,10 @@ namespace Audex.Audio
                 // Bass core is alive from here on, regardless of whether WASAPI setup below succeeds.
                 _isInitialized = true;
 
+                AudioEngineShare.RegisterCoreUser();
+                _isCoreUserRegistered = true;
                 if (!SetupWasapiAndMixer(deviceIndex))
                 {
-                    // No usable output device at all — nothing left to keep the core alive for.
-                    Bass.Free();
-                    _isInitialized = false;
                     SetState(AudioPlayerState.Error);
                     return false;
                 }
@@ -142,13 +174,31 @@ namespace Audex.Audio
         /// </summary>
         private bool SetupWasapiAndMixer(int deviceIndex)
         {
-            if (!BassWasapi.Init(deviceIndex, 0, 0, WasapiInitFlags.Shared, 0f, 0f, _wasapiProc, IntPtr.Zero))
+            int endpoint = deviceIndex;
+            if (endpoint == -1)
             {
-                Logger.Error($"[AudioPlayer] BassWasapi.Init({deviceIndex}) failed: {Bass.LastError}");
-                return false;
+                for (int i = 0; i < BassWasapi.DeviceCount; i++)
+                {
+                    var info = BassWasapi.GetDeviceInfo(i);
+                    if (info.IsDefault && info.IsEnabled && !info.IsInput && !info.IsLoopback)
+                    {
+                        endpoint = i;
+                        break;
+                    }
+                }
+                if (endpoint < 0) return false;
             }
 
-            // Get the actual WASAPI device format for the mixer
+            bool existing = Outputs.TryGetValue(endpoint, out var output);
+            if (existing)
+                BassWasapi.CurrentDevice = endpoint;
+            else
+            {
+                output = new Output();
+                if (!BassWasapi.Init(endpoint, 0, 0, WasapiInitFlags.Shared, 0f, 0f, output.Callback, IntPtr.Zero))
+                    return false;
+            }
+
             var wasapiInfo = BassWasapi.Info;
             _wasapiFreq = wasapiInfo.Frequency;
             _wasapiChannels = wasapiInfo.Channels;
@@ -162,11 +212,11 @@ namespace Audex.Audio
             if (_mixerStream == 0)
             {
                 Logger.Error($"[AudioPlayer] CreateMixerStream failed: {Bass.LastError}");
-                BassWasapi.Free();
+                if (!existing) BassWasapi.Free();
                 return false;
             }
 
-            if (!BassWasapi.Start())
+            if (!existing && !BassWasapi.Start())
             {
                 Logger.Error($"[AudioPlayer] BassWasapi.Start() failed: {Bass.LastError}");
                 Bass.StreamFree(_mixerStream);
@@ -177,6 +227,10 @@ namespace Audex.Audio
 
             _currentDeviceIndex = deviceIndex;
             _wasapiReady = true;
+            _output = output!;
+            _endpoint = endpoint;
+            Outputs[endpoint] = _output;
+            _output.Users++;
             Logger.Info($"[AudioPlayer] WASAPI ready — device {deviceIndex}: {_wasapiFreq}Hz / {_wasapiChannels}ch");
             return true;
         }
@@ -335,6 +389,16 @@ namespace Audex.Audio
                 }
             }
 
+            var output = _output;
+            if (output == null) return;
+            AudioPlayer? previous;
+            lock (output.Gate)
+            {
+                previous = output.Active;
+                output.Active = this;
+            }
+            if (previous != this) previous?.Pause();
+
             // Unpause the channel in the mixer to start feeding data
             BassMix.ChannelFlags(_decodeStream, BassFlags.Default, BassFlags.MixerChanPause);
             SetState(AudioPlayerState.Playing);
@@ -377,6 +441,8 @@ namespace Audex.Audio
         public void SetVolume(float volume)
         {
             float clamped = Math.Max(0.0f, Math.Min(1.0f, volume));
+            if (_output == null) return;
+            BassWasapi.CurrentDevice = _endpoint;
             BassWasapi.SetVolume(WasapiVolumeTypes.Session, clamped);
         }
 
@@ -384,6 +450,8 @@ namespace Audex.Audio
         /// <param name="muted">True to mute, false to unmute.</param>
         public void SetMute(bool muted)
         {
+            if (_output == null) return;
+            BassWasapi.CurrentDevice = _endpoint;
             BassWasapi.SetMute(WasapiVolumeTypes.Session, muted);
         }
 
@@ -431,10 +499,15 @@ namespace Audex.Audio
         /// </summary>
         public bool SwitchDevice(int deviceIndex)
         {
+            return BassLifetimeCoordinator.RunExclusive(() => SwitchDeviceCore(deviceIndex));
+        }
+
+        private bool SwitchDeviceCore(int deviceIndex)
+        {
             // Only the Bass core needs to be alive to attempt this — deliberately does NOT require
             // _wasapiReady, so a previously-failed switch (e.g. device was temporarily unplugged)
             // can be retried on the next file instead of staying broken for the rest of the session.
-            if (!_isInitialized) return false;
+            if (!_isInitialized) return InitializeCore(deviceIndex);
             if (deviceIndex == _currentDeviceIndex && _wasapiReady) return true; // already there and healthy
 
             Logger.Info($"[AudioPlayer] Switching WASAPI device from {_currentDeviceIndex} to {deviceIndex}");
@@ -445,8 +518,7 @@ namespace Audex.Audio
             // 2. Tear down the previous WASAPI/mixer state, if any was actually up
             if (_wasapiReady)
             {
-                BassWasapi.Stop();
-                BassWasapi.Free();
+                ReleaseOutput();
                 if (_mixerStream != 0)
                 {
                     Bass.StreamFree(_mixerStream);
@@ -578,14 +650,30 @@ namespace Audex.Audio
             BassLifetimeCoordinator.RunExclusive(ShutdownCore);
         }
 
+        private void ReleaseOutput()
+        {
+            var output = _output;
+            if (output == null) return;
+            lock (output.Gate)
+            {
+                if (output.Active == this) output.Active = null;
+            }
+            if (--output.Users == 0)
+            {
+                BassWasapi.CurrentDevice = _endpoint;
+                BassWasapi.Free();
+                Outputs.Remove(_endpoint);
+            }
+            _output = null;
+        }
+
         private void ShutdownCore()
         {
             if (!_isInitialized) return;
 
             StopAndFreeStream();
 
-            BassWasapi.Stop();
-            BassWasapi.Free();
+            ReleaseOutput();
 
             if (_mixerStream != 0)
             {
@@ -593,7 +681,14 @@ namespace Audex.Audio
                 _mixerStream = 0;
             }
 
-            Bass.Free();
+            if (_isCoreUserRegistered)
+            {
+                _isCoreUserRegistered = false;
+                if (AudioEngineShare.UnregisterCoreUser() == 0)
+                {
+                    Bass.Free();
+                }
+            }
 
             _isInitialized = false;
             _wasapiReady = false;
@@ -612,6 +707,38 @@ namespace Audex.Audio
             if (_disposed) return;
             _disposed = true;
             Shutdown();
+        }
+    }
+
+    /// <summary>
+    /// Tracks process-wide ownership of the native BASS state. BASS (like the WASAPI output device)
+    /// is initialized once per process, not per COM object, and Explorer may create a new preview
+    /// handler instance inside the same prevhost.exe while the previous one is still alive. This
+    /// holder gives every <see cref="AudioPlayer"/> the same view of who currently owns the shared
+    /// output and how many instances are still using the shared core.
+    /// </summary>
+    internal static class AudioEngineShare
+    {
+        private static readonly object Sync = new object();
+        private static int _coreUsers;
+
+        /// <summary>Counts another initialized instance using the shared BASS core.</summary>
+        public static void RegisterCoreUser()
+        {
+            lock (Sync)
+            {
+                _coreUsers++;
+            }
+        }
+
+        /// <summary>Releases one core user and returns how many remain.</summary>
+        public static int UnregisterCoreUser()
+        {
+            lock (Sync)
+            {
+                if (_coreUsers > 0) _coreUsers--;
+                return _coreUsers;
+            }
         }
     }
 }

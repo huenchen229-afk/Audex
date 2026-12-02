@@ -61,6 +61,13 @@ namespace Audex.Audio
                     continue;
                 }
 
+                if (_loadedPlugins.ContainsKey(pluginName))
+                {
+                    // Already loaded in this process. BASS plugins are process-wide, so a second
+                    // handler instance would only get BASS_ERROR_ALREADY here.
+                    continue;
+                }
+
                 try
                 {
                     int handle = Bass.PluginLoad(dllPath);
